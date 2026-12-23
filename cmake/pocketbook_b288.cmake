@@ -1,0 +1,51 @@
+# CMake toolchain file for PocketBook PB618 (Allwinner B288, SDK_6.3.0 / 6.5)
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR arm)
+
+get_filename_component(_PM_ROOT_DIR "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+if(DEFINED ENV{PB_SDK_B288} AND EXISTS "$ENV{PB_SDK_B288}")
+    set(PB_SDK_B288 "$ENV{PB_SDK_B288}")
+else()
+    set(PB_SDK_B288 "${_PM_ROOT_DIR}/sdk/SDK_6.3.0/SDK-B288")
+endif()
+
+set(PB_TOOLCHAIN_PREFIX "arm-obreey-linux-gnueabi")
+set(PB_TOOLCHAIN_ROOT "${PB_SDK_B288}/usr")
+set(PB_SYSROOT "${PB_TOOLCHAIN_ROOT}/${PB_TOOLCHAIN_PREFIX}/sysroot")
+
+if(NOT EXISTS "${PB_SYSROOT}")
+    message(FATAL_ERROR "PocketBook B288 sysroot not found at: ${PB_SYSROOT}. Run scripts/fetch_sdk.sh first.")
+endif()
+
+set(CMAKE_SYSROOT "${PB_SYSROOT}")
+set(CMAKE_FIND_ROOT_PATH "${PB_SYSROOT}" "${PB_SYSROOT}/usr" "${PB_SYSROOT}/usr/local")
+
+# Prefer gcc/g++ if PB_USE_CLANG is OFF, otherwise clang/clang++ (SDK default)
+option(PB_USE_CLANG "Use Clang from SDK-B288" OFF)
+if(PB_USE_CLANG AND EXISTS "${PB_TOOLCHAIN_ROOT}/bin/${PB_TOOLCHAIN_PREFIX}-clang")
+    set(CMAKE_C_COMPILER "${PB_TOOLCHAIN_ROOT}/bin/${PB_TOOLCHAIN_PREFIX}-clang")
+    set(CMAKE_CXX_COMPILER "${PB_TOOLCHAIN_ROOT}/bin/${PB_TOOLCHAIN_PREFIX}-clang++")
+else()
+    set(CMAKE_C_COMPILER "${_PM_ROOT_DIR}/scripts/pb_gcc_wrap.sh")
+    set(CMAKE_CXX_COMPILER "${_PM_ROOT_DIR}/scripts/pb_gxx_wrap.sh")
+endif()
+set(CMAKE_ASM_COMPILER "${_PM_ROOT_DIR}/scripts/pb_gcc_wrap.sh")
+set(CMAKE_AR "${PB_TOOLCHAIN_ROOT}/bin/${PB_TOOLCHAIN_PREFIX}-ar")
+set(CMAKE_RANLIB "${PB_TOOLCHAIN_ROOT}/bin/${PB_TOOLCHAIN_PREFIX}-ranlib")
+set(CMAKE_STRIP "${PB_TOOLCHAIN_ROOT}/bin/${PB_TOOLCHAIN_PREFIX}-strip")
+
+# Architecture flags matching SDK-B288/config.cmake (ARMv7-A, NEON, softfp)
+set(_PB_ARCH_FLAGS "-mcpu=cortex-a7 -march=armv7-a -mfpu=neon -mfloat-abi=softfp -fsigned-char -fPIC")
+set(CMAKE_C_FLAGS_INIT "${_PB_ARCH_FLAGS}")
+set(CMAKE_CXX_FLAGS_INIT "${_PB_ARCH_FLAGS}")
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-Wl,-rpath-link,${PB_SYSROOT}/lib:${PB_SYSROOT}/usr/lib:${PB_SYSROOT}/usr/local/lib")
+
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+
+# Expose InkView paths for CMakeLists.txt
+set(INKVIEW_INCLUDE_DIR "${PB_SYSROOT}/usr/local/include" CACHE PATH "InkView include dir")
+set(INKVIEW_LIB_DIR "${PB_SYSROOT}/usr/local/lib" CACHE PATH "InkView lib dir")
+set(PB_FREETYPE_INCLUDE_DIR "${PB_SYSROOT}/usr/include/freetype2" CACHE PATH "PB FreeType include dir")

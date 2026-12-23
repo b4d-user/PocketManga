@@ -1,0 +1,11 @@
+build*/
+sdk/
+dist/
+_deps/
+*.log
+*.o
+*.a
+*.app
+CMakeUserPresets.json
+.cache/
+Problems/

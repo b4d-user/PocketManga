@@ -1,0 +1,548 @@
+#include "ui/app.hpp"
+#include "ui/theme.hpp"
+#include "core/cbz.hpp"
+#include "core/fs_util.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+
+namespace pm {
+
+namespace {
+
+// Holds decoded screen-sized page in RAM (we keep at most 3: prev, current, next)
+struct CachedPage {
+    int page_index = -1;
+    GrayImage image;
+};
+
+class ReaderScreen : public Screen {
+public:
+    ReaderScreen(App& app, const Manga& manga, const std::vector<Chapter>& chapters,
+                 int chapter_idx, int start_page)
+        : app_(app), manga_(manga), chapters_(chapters),
+          ch_idx_(chapter_idx), page_idx_(start_page) {}
+
+    ~ReaderScreen() override {
+        alive_->store(false);
+    }
+
+    bool show_navbar() const override { return false; }
+
+    void on_show() override {
+        load_chapter(ch_idx_, page_idx_);
+    }
+
+    void load_chapter(int idx, int start_page) {
+        if (idx < 0 || idx >= static_cast<int>(chapters_.size())) return;
+        ch_idx_ = idx;
+        page_idx_ = std::max(0, start_page);
+        sub_idx_ = 0;
+        sub_count_ = 1;
+        pages_.clear();
+        cbz_.close();
+        offline_ = false;
+        loading_pages_ = true;
+        error_.clear();
+        clear_cache();
+
+        Chapter ch = chapters_[static_cast<size_t>(ch_idx_)];
+        // Refresh downloaded status from DB
+        Chapter fresh;
+        if (app_.db().get_chapter(ch.db_id, fresh)) {
+            ch = fresh;
+            chapters_[static_cast<size_t>(ch_idx_)] = fresh;
+        }
+
+        if (ch.is_downloaded && !ch.local_cbz_path.empty() && fs::exists(ch.local_cbz_path)) {
+            if (cbz_.open(ch.local_cbz_path) && cbz_.page_count() > 0) {
+                offline_ = true;
+                total_pages_ = cbz_.page_count();
+                if (page_idx_ >= total_pages_) page_idx_ = total_pages_ - 1;
+                loading_pages_ = false;
+                ensure_page_loaded(page_idx_, true);
+                prefetch_neighbor(page_idx_ + 1);
+                save_progress();
+                app_.request_render(true);
+                return;
+            }
+        }
+
+        // Online fetch page list via extension
+        total_pages_ = 0;
+        app_.request_render(true);
+        std::string src = manga_.source_id;
+        std::string rid = ch.remote_id;
+        bool ds = app_.config().mangadex_data_saver;
+        auto alive = alive_;
+        int my_gen = ++gen_;
+
+        std::thread([this, alive, my_gen, src, rid, ds]() {
+            std::vector<PageInfo> list;
+            std::string err;
+            bool ok = app_.ext().get_pages(src, rid, ds, list, err);
+            app_.post_ui([this, alive, my_gen, ok, list, err]() {
+                if (!alive->load() || my_gen != gen_) return;
+                loading_pages_ = false;
+                if (!ok || list.empty()) {
+                    error_ = ok ? app_.i18n().tr("reader.no_pages") : err;
+                    app_.request_render(false);
+                    return;
+                }
+                pages_ = list;
+                total_pages_ = static_cast<int>(pages_.size());
+                if (page_idx_ >= total_pages_) page_idx_ = total_pages_ - 1;
+                ensure_page_loaded(page_idx_, true);
+                prefetch_neighbor(page_idx_ + 1);
+                save_progress();
+                app_.request_render(true);
+            });
+        }).detach();
+    }
+
+    void clear_cache() {
+        std::lock_guard<std::mutex> lock(cache_mutex_);
+        cache_.clear();
+    }
+
+    void trim_cache(int cur_page) {
+        std::lock_guard<std::mutex> lock(cache_mutex_);
+        for (auto it = cache_.begin(); it != cache_.end(); ) {
+            if (it->first < cur_page - 1 || it->first > cur_page + 1) {
+                it = cache_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    bool fetch_and_render_page(int p_idx, int s_idx, GrayImage& out_img, int& out_sub_cnt) {
+        std::vector<uint8_t> raw;
+        if (offline_) {
+            if (!cbz_.read_page(p_idx, raw)) return false;
+        } else {
+            if (p_idx < 0 || p_idx >= static_cast<int>(pages_.size())) return false;
+            const PageInfo& pi = pages_[static_cast<size_t>(p_idx)];
+            std::map<std::string, std::string> headers;
+            if (!pi.referer.empty()) headers["Referer"] = pi.referer;
+            if (!pi.user_agent.empty()) headers["User-Agent"] = pi.user_agent;
+            if (!app_.http().download_bytes(pi.url, raw, headers)) return false;
+        }
+        GrayImage gray;
+        if (!img::decode_to_gray(raw.data(), raw.size(), gray)) return false;
+        out_img = img::render_for_screen(gray,
+                                         app_.platform().width(),
+                                         app_.platform().height(),
+                                         app_.config().fit_mode,
+                                         app_.config().auto_crop,
+                                         app_.config().dither_16,
+                                         s_idx,
+                                         &out_sub_cnt);
+        return !out_img.empty();
+    }
+
+    void ensure_page_loaded(int p_idx, bool render_now) {
+        if (p_idx < 0 || p_idx >= total_pages_) return;
+        if (offline_) {
+            // Fast local CBZ decode
+            GrayImage im;
+            int sc = 1;
+            if (fetch_and_render_page(p_idx, sub_idx_, im, sc)) {
+                sub_count_ = sc;
+                std::lock_guard<std::mutex> lock(cache_mutex_);
+                cache_[p_idx] = std::move(im);
+            } else if (render_now) {
+                error_ = app_.i18n().tr1("reader.error_page", std::to_string(p_idx + 1));
+            }
+            return;
+        }
+
+        // Check RAM cache first
+        {
+            std::lock_guard<std::mutex> lock(cache_mutex_);
+            if (cache_.count(p_idx) && sub_idx_ == 0) {
+                error_.clear();
+                return;
+            }
+        }
+
+        loading_page_ = true;
+        error_.clear();
+        auto alive = alive_;
+        int my_gen = gen_;
+        int s_idx = sub_idx_;
+        int key_page = p_idx;
+        PageInfo pi = pages_[static_cast<size_t>(p_idx)];
+        int sw = app_.platform().width();
+        int sh = app_.platform().height();
+        FitMode fm = app_.config().fit_mode;
+        bool ac = app_.config().auto_crop;
+        bool dt = app_.config().dither_16;
+
+        std::thread([this, alive, my_gen, key_page, s_idx, pi, sw, sh, fm, ac, dt]() {
+            std::map<std::string, std::string> headers;
+            if (!pi.referer.empty()) headers["Referer"] = pi.referer;
+            if (!pi.user_agent.empty()) headers["User-Agent"] = pi.user_agent;
+            std::vector<uint8_t> raw;
+            bool ok = app_.http().download_bytes(pi.url, raw, headers);
+            GrayImage im;
+            int sc = 1;
+            if (ok) {
+                GrayImage g;
+                ok = img::decode_to_gray(raw.data(), raw.size(), g);
+                if (ok) {
+                    im = img::render_for_screen(g, sw, sh, fm, ac, dt, s_idx, &sc);
+                    ok = !im.empty();
+                }
+            }
+            app_.post_ui([this, alive, my_gen, key_page, s_idx, ok, im, sc]() {
+                if (!alive->load() || my_gen != gen_) return;
+                if (key_page == page_idx_) {
+                    loading_page_ = false;
+                    if (ok) {
+                        sub_count_ = sc;
+                        {
+                            std::lock_guard<std::mutex> lock(cache_mutex_);
+                            cache_[key_page] = im;
+                        }
+                        trim_cache(page_idx_);
+                        error_.clear();
+                        ++pages_since_full_;
+                        bool full = (pages_since_full_ >= app_.config().full_update_every);
+                        if (full) pages_since_full_ = 0;
+                        app_.request_render(full);
+                    } else {
+                        error_ = app_.i18n().tr1("reader.error_page", std::to_string(key_page + 1));
+                        app_.request_render(false);
+                    }
+                } else if (ok && s_idx == 0) {
+                    std::lock_guard<std::mutex> lock(cache_mutex_);
+                    cache_[key_page] = im;
+                }
+            });
+        }).detach();
+    }
+
+    void prefetch_neighbor(int p_idx) {
+        if (offline_ || p_idx < 0 || p_idx >= total_pages_) return;
+        {
+            std::lock_guard<std::mutex> lock(cache_mutex_);
+            if (cache_.count(p_idx)) return;
+        }
+        auto alive = alive_;
+        int my_gen = gen_;
+        PageInfo pi = pages_[static_cast<size_t>(p_idx)];
+        int sw = app_.platform().width();
+        int sh = app_.platform().height();
+        FitMode fm = app_.config().fit_mode;
+        bool ac = app_.config().auto_crop;
+        bool dt = app_.config().dither_16;
+        std::thread([this, alive, my_gen, p_idx, pi, sw, sh, fm, ac, dt]() {
+            std::map<std::string, std::string> headers;
+            if (!pi.referer.empty()) headers["Referer"] = pi.referer;
+            if (!pi.user_agent.empty()) headers["User-Agent"] = pi.user_agent;
+            std::vector<uint8_t> raw;
+            if (!app_.http().download_bytes(pi.url, raw, headers)) return;
+            GrayImage g;
+            if (!img::decode_to_gray(raw.data(), raw.size(), g)) return;
+            int sc = 1;
+            GrayImage im = img::render_for_screen(g, sw, sh, fm, ac, dt, 0, &sc);
+            if (!im.empty() && alive->load() && my_gen == gen_) {
+                std::lock_guard<std::mutex> lock(cache_mutex_);
+                cache_[p_idx] = std::move(im);
+            }
+        }).detach();
+    }
+
+    void save_progress() {
+        if (ch_idx_ < 0 || ch_idx_ >= static_cast<int>(chapters_.size())) return;
+        const Chapter& ch = chapters_[static_cast<size_t>(ch_idx_)];
+        app_.db().save_progress(manga_.db_id, ch.db_id, page_idx_, total_pages_);
+    }
+
+    void go_page(int delta) {
+        if (total_pages_ <= 0) return;
+        if (delta > 0) {
+            if (sub_idx_ + 1 < sub_count_) {
+                ++sub_idx_;
+                ensure_page_loaded(page_idx_, true);
+                app_.request_render(false);
+                return;
+            }
+            if (page_idx_ + 1 < total_pages_) {
+                ++page_idx_;
+                sub_idx_ = 0;
+                sub_count_ = 1;
+                trim_cache(page_idx_);
+                ensure_page_loaded(page_idx_, true);
+                prefetch_neighbor(page_idx_ + 1);
+                save_progress();
+                ++pages_since_full_;
+                bool full = (pages_since_full_ >= app_.config().full_update_every);
+                if (full) pages_since_full_ = 0;
+                app_.request_render(full);
+            } else if (ch_idx_ + 1 < static_cast<int>(chapters_.size())) {
+                app_.db().mark_chapter_read(chapters_[static_cast<size_t>(ch_idx_)].db_id, true);
+                load_chapter(ch_idx_ + 1, 0);
+            } else {
+                app_.show_toast(app_.i18n().tr("reader.end_of_chapter"));
+            }
+        } else if (delta < 0) {
+            if (sub_idx_ > 0) {
+                --sub_idx_;
+                ensure_page_loaded(page_idx_, true);
+                app_.request_render(false);
+                return;
+            }
+            if (page_idx_ > 0) {
+                --page_idx_;
+                sub_idx_ = 0;
+                sub_count_ = 1;
+                trim_cache(page_idx_);
+                ensure_page_loaded(page_idx_, true);
+                save_progress();
+                ++pages_since_full_;
+                bool full = (pages_since_full_ >= app_.config().full_update_every);
+                if (full) pages_since_full_ = 0;
+                app_.request_render(full);
+            } else if (ch_idx_ > 0) {
+                load_chapter(ch_idx_ - 1, 0);
+            }
+        }
+    }
+
+    void toggle_bookmark() {
+        const Chapter& ch = chapters_[static_cast<size_t>(ch_idx_)];
+        if (app_.db().has_bookmark(ch.db_id, page_idx_)) {
+            app_.db().remove_bookmark_at(ch.db_id, page_idx_);
+            app_.show_toast(app_.i18n().tr("reader.bookmark_removed"));
+        } else {
+            app_.db().add_bookmark(manga_.db_id, ch.db_id, page_idx_, "");
+            app_.show_toast(app_.i18n().tr("reader.bookmark_added"));
+        }
+    }
+
+    void render(Canvas& c) override {
+        c.clear(theme::WHITE);
+        const Chapter& ch = chapters_[static_cast<size_t>(ch_idx_)];
+
+        if (loading_pages_) {
+            c.draw_text_center(Rect{0, 0, c.width(), c.height()},
+                               app_.i18n().tr("reader.loading_pages"), theme::FONT_TITLE, theme::BLACK);
+            return;
+        }
+
+        if (!error_.empty()) {
+            c.draw_text_wrapped(40, c.height() / 2 - 60, c.width() - 80, 120,
+                                error_, theme::FONT_BODY, theme::BLACK);
+        } else {
+            GrayImage cur;
+            bool has_img = false;
+            {
+                std::lock_guard<std::mutex> lock(cache_mutex_);
+                auto it = cache_.find(page_idx_);
+                if (it != cache_.end()) {
+                    cur = it->second;
+                    has_img = true;
+                }
+            }
+            if (has_img) {
+                c.blit_gray(cur, 0, 0);
+            } else {
+                c.draw_text_center(Rect{0, 0, c.width(), c.height()},
+                                   app_.i18n().tr1("reader.loading_page", std::to_string(page_idx_ + 1)),
+                                   theme::FONT_TITLE, theme::BLACK);
+            }
+        }
+
+        // Minimal corner indicator (tiny, unobtrusive)
+        if (!hud_) {
+            std::string badge = std::to_string(page_idx_ + 1) + "/" + std::to_string(std::max(1, total_pages_));
+            if (app_.db().has_bookmark(ch.db_id, page_idx_)) badge = "* " + badge;
+            int bw = c.measure_text(badge, theme::FONT_TINY, true) + 12;
+            c.fill_rect(c.width() - bw - 6, c.height() - 24, bw, 20, theme::WHITE);
+            c.stroke_rect(c.width() - bw - 6, c.height() - 24, bw, 20, theme::LIGHT_GRAY, 1);
+            c.draw_text_center(Rect{c.width() - bw - 6, c.height() - 24, bw, 20},
+                               badge, theme::FONT_TINY, theme::BLACK, true);
+            return;
+        }
+
+        // HUD Overlay
+        int top_h = 84;
+        c.fill_rect(0, 0, c.width(), top_h, theme::WHITE);
+        c.draw_hline(0, top_h, c.width(), theme::BLACK, 2);
+        hud_exit_ = Rect{12, 16, 110, 48};
+        c.draw_button(hud_exit_, app_.i18n().tr("reader.exit"), false, true, theme::FONT_SMALL);
+
+        bool bookmarked = app_.db().has_bookmark(ch.db_id, page_idx_);
+        hud_bm_ = Rect{c.width() - 150, 16, 138, 48};
+        c.draw_button(hud_bm_, app_.i18n().tr(bookmarked ? "reader.bookmarked_btn" : "reader.bookmark_btn"),
+                      bookmarked, true, theme::FONT_SMALL);
+
+        std::string info = app_.i18n().tr3("reader.chapter_page", ch.number,
+                                           std::to_string(page_idx_ + 1),
+                                           std::to_string(std::max(1, total_pages_)));
+        c.draw_text(134, 16, manga_.title, theme::FONT_BODY, theme::BLACK, true, c.width() - 296);
+        std::string mode_tag = app_.i18n().tr(offline_ ? "reader.offline" : "reader.online");
+        c.draw_text(134, 46, info + "  [" + mode_tag + "]", theme::FONT_SMALL, theme::DARK_GRAY, false, c.width() - 296);
+
+        // Bottom HUD
+        int bot_h = 152;
+        int by = c.height() - bot_h;
+        c.fill_rect(0, by, c.width(), bot_h, theme::WHITE);
+        c.draw_hline(0, by, c.width(), theme::BLACK, 2);
+
+        // Row 1: progress bar + prev/next chapter
+        hud_prev_ch_ = Rect{12, by + 12, 130, 44};
+        hud_next_ch_ = Rect{c.width() - 142, by + 12, 130, 44};
+        c.draw_button(hud_prev_ch_, app_.i18n().tr("reader.prev_chapter"), false, ch_idx_ > 0, theme::FONT_TINY);
+        c.draw_button(hud_next_ch_, app_.i18n().tr("reader.next_chapter"), false,
+                      ch_idx_ + 1 < static_cast<int>(chapters_.size()), theme::FONT_TINY);
+        float ratio = (total_pages_ > 1) ? static_cast<float>(page_idx_) / (total_pages_ - 1) : 1.0f;
+        c.draw_progress_bar(Rect{154, by + 22, c.width() - 308, 24}, ratio);
+
+        // Row 2: fit, dir, crop, refresh
+        int r2y = by + 72;
+        int gap = 10;
+        int bw4 = (c.width() - 24 - gap * 3) / 4;
+        hud_fit_ = Rect{12, r2y, bw4, 52};
+        hud_dir_ = Rect{12 + (bw4 + gap), r2y, bw4, 52};
+        hud_crop_ = Rect{12 + (bw4 + gap) * 2, r2y, bw4, 52};
+        hud_refresh_ = Rect{12 + (bw4 + gap) * 3, r2y, bw4, 52};
+
+        const char* fit_key = "reader.fit_screen";
+        if (app_.config().fit_mode == FitMode::FitWidth) fit_key = "reader.fit_width";
+        else if (app_.config().fit_mode == FitMode::SplitSpread) fit_key = "reader.split_spread";
+        else if (app_.config().fit_mode == FitMode::Webtoon) fit_key = "reader.webtoon";
+
+        c.draw_button(hud_fit_, app_.i18n().tr(fit_key), false, true, theme::FONT_SMALL);
+        c.draw_button(hud_dir_, app_.i18n().tr(app_.config().reading_dir == ReadingDirection::RTL ? "reader.dir_rtl" : "reader.dir_ltr"),
+                      false, true, theme::FONT_SMALL);
+        c.draw_button(hud_crop_, app_.i18n().tr(app_.config().auto_crop ? "reader.crop_on" : "reader.crop_off"),
+                      app_.config().auto_crop, true, theme::FONT_TINY);
+        c.draw_button(hud_refresh_, app_.i18n().tr("reader.full_refresh"), false, true, theme::FONT_TINY);
+    }
+
+    void on_event(const InputEvent& ev) override {
+        bool rtl = (app_.config().reading_dir == ReadingDirection::RTL);
+        if (ev.type == InputType::KeyPress) {
+            if (ev.key == Key::Back) {
+                if (hud_) { hud_ = false; app_.request_render(false); }
+                else app_.pop_screen();
+            } else if (ev.key == Key::Ok || ev.key == Key::Menu) {
+                hud_ = !hud_;
+                app_.request_render(false);
+            } else if (ev.key == Key::NextPage) {
+                go_page(1);
+            } else if (ev.key == Key::PrevPage) {
+                go_page(-1);
+            } else if (ev.key == Key::Right) {
+                go_page(rtl ? -1 : 1);
+            } else if (ev.key == Key::Left) {
+                go_page(rtl ? 1 : -1);
+            }
+            return;
+        }
+        if (ev.type == InputType::SwipeLeft) { go_page(rtl ? -1 : 1); return; }
+        if (ev.type == InputType::SwipeRight) { go_page(rtl ? 1 : -1); return; }
+
+        if (ev.type == InputType::Tap) {
+            if (hud_) {
+                if (hud_exit_.contains(ev.x, ev.y)) { app_.pop_screen(); return; }
+                if (hud_bm_.contains(ev.x, ev.y)) { toggle_bookmark(); return; }
+                if (hud_prev_ch_.contains(ev.x, ev.y) && ch_idx_ > 0) {
+                    hud_ = false;
+                    load_chapter(ch_idx_ - 1, 0);
+                    return;
+                }
+                if (hud_next_ch_.contains(ev.x, ev.y) && ch_idx_ + 1 < static_cast<int>(chapters_.size())) {
+                    hud_ = false;
+                    load_chapter(ch_idx_ + 1, 0);
+                    return;
+                }
+                if (hud_fit_.contains(ev.x, ev.y)) {
+                    int m = (static_cast<int>(app_.config().fit_mode) + 1) % 4;
+                    app_.config().fit_mode = static_cast<FitMode>(m);
+                    app_.save_settings();
+                    clear_cache();
+                    ensure_page_loaded(page_idx_, true);
+                    app_.request_render(false);
+                    return;
+                }
+                if (hud_dir_.contains(ev.x, ev.y)) {
+                    app_.config().reading_dir = (app_.config().reading_dir == ReadingDirection::RTL)
+                        ? ReadingDirection::LTR : ReadingDirection::RTL;
+                    app_.save_settings();
+                    app_.request_render(false);
+                    return;
+                }
+                if (hud_crop_.contains(ev.x, ev.y)) {
+                    app_.config().auto_crop = !app_.config().auto_crop;
+                    app_.save_settings();
+                    clear_cache();
+                    ensure_page_loaded(page_idx_, true);
+                    app_.request_render(false);
+                    return;
+                }
+                if (hud_refresh_.contains(ev.x, ev.y)) {
+                    hud_ = false;
+                    app_.request_render(true);
+                    return;
+                }
+                hud_ = false;
+                app_.request_render(false);
+                return;
+            }
+
+            // 3 tap zones: left / center (HUD) / right
+            int w = app_.platform().width();
+            if (ev.x < w / 3) {
+                go_page(rtl ? 1 : -1);
+            } else if (ev.x > (w * 2) / 3) {
+                go_page(rtl ? -1 : 1);
+            } else {
+                hud_ = true;
+                app_.request_render(false);
+            }
+        }
+    }
+
+private:
+    App& app_;
+    Manga manga_;
+    std::vector<Chapter> chapters_;
+    int ch_idx_ = 0;
+    int page_idx_ = 0;
+    int sub_idx_ = 0;
+    int sub_count_ = 1;
+    int total_pages_ = 0;
+    int pages_since_full_ = 0;
+    bool offline_ = false;
+    bool loading_pages_ = false;
+    bool loading_page_ = false;
+    bool hud_ = false;
+    std::string error_;
+
+    CbzReader cbz_;
+    std::vector<PageInfo> pages_;
+    std::unordered_map<int, GrayImage> cache_;
+    std::mutex cache_mutex_;
+    std::shared_ptr<std::atomic<bool>> alive_{new std::atomic<bool>(true)};
+    int gen_ = 0;
+
+    Rect hud_exit_, hud_bm_, hud_prev_ch_, hud_next_ch_;
+    Rect hud_fit_, hud_dir_, hud_crop_, hud_refresh_;
+};
+
+} // namespace
+
+std::unique_ptr<Screen> make_reader_screen(App& app, const Manga& manga,
+                                           const std::vector<Chapter>& chapters,
+                                           int chapter_idx, int start_page) {
+    return std::unique_ptr<Screen>(new ReaderScreen(app, manga, chapters, chapter_idx, start_page));
+}
+
+} // namespace pm
