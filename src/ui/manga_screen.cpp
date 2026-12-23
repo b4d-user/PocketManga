@@ -31,8 +31,21 @@ public:
         }
     }
 
-    void fetch_remote() {
+    void fetch_remote(bool retried = false) {
         if (loading_) return;
+        bool need_net = chapters_.empty() || retried;
+        if (need_net) {
+            if (!app_.platform().ensure_network(retried)) {
+                if (chapters_.empty()) {
+                    app_.show_toast(app_.i18n().tr("browse.network_error"));
+                }
+                app_.request_render(false);
+                return;
+            }
+        } else if (!app_.platform().is_network_connected()) {
+            // Chapters already cached locally: allow offline browsing without forcing Wi-Fi dialog
+            return;
+        }
         loading_ = true;
         std::string src = manga_.source_id;
         std::string rid = manga_.remote_id;
@@ -40,7 +53,7 @@ public:
         std::string lang = app_.config().mangadex_lang;
         app_.request_render(false);
 
-        std::thread([this, src, rid, mid, lang]() {
+        std::thread([this, src, rid, mid, lang, retried]() {
             Manga details = manga_;
             std::string err;
             app_.ext().get_manga(src, rid, details, err);
@@ -53,8 +66,12 @@ public:
             if (ok && !chs.empty()) {
                 app_.db().upsert_chapters(mid, src, chs);
             }
-            app_.post_ui([this, ok, cerr]() {
+            app_.post_ui([this, ok, cerr, retried]() {
                 loading_ = false;
+                if (!ok && !retried && chapters_.empty() && HttpClient::is_network_error(cerr)) {
+                    fetch_remote(true);
+                    return;
+                }
                 Manga fresh;
                 if (app_.db().get_manga(manga_.db_id, fresh)) manga_ = fresh;
                 chapters_ = app_.db().get_chapters(manga_.db_id, ascending_);

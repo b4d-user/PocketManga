@@ -176,17 +176,16 @@ void dither_16_levels(GrayImage& img) {
     }
 }
 
-GrayImage render_for_screen(const GrayImage& src,
-                            int screen_w,
-                            int screen_h,
-                            FitMode mode,
-                            bool do_auto_crop,
-                            bool do_dither,
-                            int sub_index,
-                            int* out_sub_count) {
-    if (out_sub_count) *out_sub_count = 1;
-    if (src.empty() || screen_w <= 0 || screen_h <= 0) return GrayImage();
+namespace {
 
+GrayImage prepare_work_image(const GrayImage& src,
+                             int screen_w,
+                             int screen_h,
+                             FitMode mode,
+                             bool do_auto_crop,
+                             int sub_index,
+                             int* out_sub_count) {
+    if (out_sub_count) *out_sub_count = 1;
     GrayImage work = do_auto_crop ? auto_crop(src) : src;
 
     if (mode == FitMode::SplitSpread && work.width > work.height * 1.15f) {
@@ -223,6 +222,23 @@ GrayImage render_for_screen(const GrayImage& src,
                     static_cast<size_t>(work.width) * static_cast<size_t>(sh));
         work = std::move(slice);
     }
+    return work;
+}
+
+} // namespace
+
+GrayImage render_for_screen(const GrayImage& src,
+                            int screen_w,
+                            int screen_h,
+                            FitMode mode,
+                            bool do_auto_crop,
+                            bool do_dither,
+                            int sub_index,
+                            int* out_sub_count) {
+    if (out_sub_count) *out_sub_count = 1;
+    if (src.empty() || screen_w <= 0 || screen_h <= 0) return GrayImage();
+
+    GrayImage work = prepare_work_image(src, screen_w, screen_h, mode, do_auto_crop, sub_index, out_sub_count);
 
     double sx = static_cast<double>(screen_w) / static_cast<double>(work.width);
     double sy = static_cast<double>(screen_h) / static_cast<double>(work.height);
@@ -253,6 +269,101 @@ GrayImage render_for_screen(const GrayImage& src,
         std::memcpy(&canvas.pixels[static_cast<size_t>(oy + y) * screen_w + ox],
                     &scaled.pixels[static_cast<size_t>(y) * dw + src_ox],
                     static_cast<size_t>(copy_w));
+    }
+    return canvas;
+}
+
+GrayImage render_zoomed_view(const GrayImage& src,
+                             int screen_w,
+                             int screen_h,
+                             FitMode mode,
+                             bool do_auto_crop,
+                             bool do_dither,
+                             int sub_index,
+                             float zoom,
+                             float& center_x_norm,
+                             float& center_y_norm,
+                             int* out_sub_count) {
+    if (zoom <= 1.01f) {
+        center_x_norm = 0.5f;
+        center_y_norm = 0.5f;
+        return render_for_screen(src, screen_w, screen_h, mode, do_auto_crop, do_dither, sub_index, out_sub_count);
+    }
+    if (out_sub_count) *out_sub_count = 1;
+    if (src.empty() || screen_w <= 0 || screen_h <= 0) return GrayImage();
+
+    float z = std::max(1.0f, std::min(zoom, 4.0f));
+    GrayImage work = prepare_work_image(src, screen_w, screen_h, mode, do_auto_crop, sub_index, out_sub_count);
+
+    double sx = static_cast<double>(screen_w) / static_cast<double>(work.width);
+    double sy = static_cast<double>(screen_h) / static_cast<double>(work.height);
+    double base_scale = (mode == FitMode::FitWidth) ? sx : std::min(sx, sy);
+    double total_scale = base_scale * static_cast<double>(z);
+
+    double virt_w = static_cast<double>(work.width) * total_scale;
+    double virt_h = static_cast<double>(work.height) * total_scale;
+
+    int ix0 = 0, iy0 = 0;
+    int iw = work.width, ih = work.height;
+    int dw = screen_w, dh = screen_h;
+
+    if (virt_w <= screen_w) {
+        center_x_norm = 0.5f;
+        ix0 = 0;
+        iw = work.width;
+        dw = std::max(1, std::min(screen_w, static_cast<int>(std::lround(virt_w))));
+    } else {
+        double vis_w = static_cast<double>(screen_w) / total_scale;
+        float half_x = static_cast<float>((vis_w * 0.5) / static_cast<double>(work.width));
+        center_x_norm = std::max(half_x, std::min(1.0f - half_x, center_x_norm));
+        double fx0 = static_cast<double>(center_x_norm) * work.width - vis_w * 0.5;
+        ix0 = std::max(0, std::min(work.width - 1, static_cast<int>(std::floor(fx0))));
+        iw = std::max(1, std::min(work.width - ix0, static_cast<int>(std::ceil(vis_w))));
+        dw = screen_w;
+    }
+
+    if (virt_h <= screen_h) {
+        center_y_norm = 0.5f;
+        iy0 = 0;
+        ih = work.height;
+        dh = std::max(1, std::min(screen_h, static_cast<int>(std::lround(virt_h))));
+    } else {
+        double vis_h = static_cast<double>(screen_h) / total_scale;
+        float half_y = static_cast<float>((vis_h * 0.5) / static_cast<double>(work.height));
+        center_y_norm = std::max(half_y, std::min(1.0f - half_y, center_y_norm));
+        double fy0 = static_cast<double>(center_y_norm) * work.height - vis_h * 0.5;
+        iy0 = std::max(0, std::min(work.height - 1, static_cast<int>(std::floor(fy0))));
+        ih = std::max(1, std::min(work.height - iy0, static_cast<int>(std::ceil(vis_h))));
+        dh = screen_h;
+    }
+
+    // Crop only the visible source rectangle to keep RAM and CPU minimal on PB618
+    GrayImage crop;
+    crop.width = iw;
+    crop.height = ih;
+    crop.pixels.resize(static_cast<size_t>(iw) * static_cast<size_t>(ih));
+    for (int y = 0; y < ih; ++y) {
+        std::memcpy(&crop.pixels[static_cast<size_t>(y) * iw],
+                    &work.pixels[static_cast<size_t>(iy0 + y) * work.width + ix0],
+                    static_cast<size_t>(iw));
+    }
+
+    GrayImage scaled = resize_gray(crop, dw, dh);
+    if (do_dither) {
+        dither_16_levels(scaled);
+    }
+
+    GrayImage canvas;
+    canvas.width = screen_w;
+    canvas.height = screen_h;
+    canvas.pixels.assign(static_cast<size_t>(screen_w) * static_cast<size_t>(screen_h), 255);
+
+    int ox = (screen_w - dw) / 2;
+    int oy = (screen_h - dh) / 2;
+    for (int y = 0; y < dh; ++y) {
+        std::memcpy(&canvas.pixels[static_cast<size_t>(oy + y) * screen_w + ox],
+                    &scaled.pixels[static_cast<size_t>(y) * dw],
+                    static_cast<size_t>(dw));
     }
     return canvas;
 }

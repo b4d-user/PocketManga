@@ -3,6 +3,8 @@
 #include "core/fs_util.hpp"
 #include "core/log.hpp"
 
+#include <chrono>
+#include <condition_variable>
 #include <thread>
 
 namespace pm {
@@ -13,6 +15,7 @@ App::App(Platform& platform)
       downloader_(db_, ext_, http_) {}
 
 App::~App() {
+    exiting_.store(true);
     downloader_.stop();
     HttpClient::global_cleanup();
     log::shutdown();
@@ -90,6 +93,27 @@ void App::init_assets_and_services() {
         post_ui([this]() {
             request_render(false);
         });
+    });
+    downloader_.set_reconnect_callback([this]() -> bool {
+        if (exiting_.load()) return false;
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        auto ok = std::make_shared<std::atomic<bool>>(false);
+        auto mtx = std::make_shared<std::mutex>();
+        auto cv = std::make_shared<std::condition_variable>();
+        post_ui([this, done, ok, mtx, cv]() {
+            bool res = !exiting_.load() && platform_.ensure_network(true);
+            ok->store(res);
+            {
+                std::lock_guard<std::mutex> lock(*mtx);
+                done->store(true);
+            }
+            cv->notify_all();
+        });
+        std::unique_lock<std::mutex> lock(*mtx);
+        cv->wait_for(lock, std::chrono::seconds(90), [this, done]() {
+            return done->load() || exiting_.load();
+        });
+        return done->load() && ok->load();
     });
     downloader_.start();
 
@@ -178,7 +202,8 @@ const GrayImage* App::get_cover(const std::string& source_id,
         }
     }
 
-    // Queue background download once
+    // Queue background download once (only when network is active)
+    if (!platform_.is_network_connected()) return nullptr;
     {
         std::lock_guard<std::mutex> lock(cover_mutex_);
         if (cover_inflight_.count(key)) return nullptr;
@@ -287,11 +312,20 @@ void App::on_platform_event(const InputEvent& ev) {
         return;
     }
     if (ev.type == InputType::Exit) {
-        exiting_ = true;
+        exiting_.store(true);
         return;
     }
     if (ev.type == InputType::Tick) {
         drain_ui_queue();
+        if (downloader_.has_active_work()) {
+            ++keepalive_ticks_;
+            if (keepalive_ticks_ >= 130) { // ~20s at 150ms tick
+                keepalive_ticks_ = 0;
+                platform_.keep_network_alive();
+            }
+        } else {
+            keepalive_ticks_ = 0;
+        }
         if (toast_ticks_ > 0) {
             --toast_ticks_;
             if (toast_ticks_ == 0) {

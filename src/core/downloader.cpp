@@ -50,6 +50,19 @@ void Downloader::set_change_callback(ChangeCallback cb) {
     on_change_ = cb;
 }
 
+void Downloader::set_reconnect_callback(ReconnectCallback cb) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    on_reconnect_ = cb;
+}
+
+bool Downloader::has_active_work() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (size_t i = 0; i < tasks_.size(); ++i) {
+        if (tasks_[i].status == DownloadStatus::Running) return true;
+    }
+    return false;
+}
+
 void Downloader::notify() {
     ChangeCallback cb;
     {
@@ -180,17 +193,26 @@ void Downloader::worker_loop() {
 
 void Downloader::process_task(DownloadTask& task) {
     log::info("dl", "Starting download: " + task.manga_title + " ch." + task.chapter_number);
+    ReconnectCallback reconnect_cb;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        reconnect_cb = on_reconnect_;
+    }
+
     std::vector<PageInfo> pages;
     std::string err;
     if (!ext_.get_pages(task.source_id, task.chapter_remote_id, data_saver_.load(), pages, err)) {
-        task.status = DownloadStatus::Failed;
-        task.error_msg = err.empty() ? "get_pages failed" : err;
-        log::error("dl", "get_pages failed: " + task.error_msg);
-        return;
+        if (!stopping_.load() && !cancel_current_.load() &&
+            HttpClient::is_network_error(err) && reconnect_cb && reconnect_cb()) {
+            err.clear();
+            pages.clear();
+            ext_.get_pages(task.source_id, task.chapter_remote_id, data_saver_.load(), pages, err);
+        }
     }
     if (pages.empty()) {
         task.status = DownloadStatus::Failed;
-        task.error_msg = "No pages";
+        task.error_msg = err.empty() ? "No pages" : err;
+        log::error("dl", "get_pages failed: " + task.error_msg);
         return;
     }
 
@@ -228,10 +250,19 @@ void Downloader::process_task(DownloadTask& task) {
         std::vector<uint8_t> raw;
         std::string dl_err;
         if (!http_.download_bytes(pages[i].url, raw, headers, &cancel_current_, &dl_err)) {
-            cbz.abort();
-            task.status = cancel_current_.load() ? DownloadStatus::Cancelled : DownloadStatus::Failed;
-            task.error_msg = dl_err.empty() ? "page download failed" : dl_err;
-            return;
+            bool recovered = false;
+            if (!stopping_.load() && !cancel_current_.load() &&
+                HttpClient::is_network_error(dl_err) && reconnect_cb && reconnect_cb()) {
+                dl_err.clear();
+                raw.clear();
+                recovered = http_.download_bytes(pages[i].url, raw, headers, &cancel_current_, &dl_err);
+            }
+            if (!recovered) {
+                cbz.abort();
+                task.status = cancel_current_.load() ? DownloadStatus::Cancelled : DownloadStatus::Failed;
+                task.error_msg = dl_err.empty() ? "page download failed" : dl_err;
+                return;
+            }
         }
 
         std::vector<uint8_t> to_store;

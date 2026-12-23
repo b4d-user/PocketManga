@@ -43,6 +43,7 @@ public:
                         std::string* out_error = nullptr) const;
 
     static std::string url_encode(const std::string& s);
+    static bool is_network_error(const std::string& err);
 
 private:
     HttpResponse perform(const std::string& url,

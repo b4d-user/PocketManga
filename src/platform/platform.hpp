@@ -17,7 +17,9 @@ enum class Key {
     Right,
     PrevPage,
     NextPage,
-    Menu
+    Menu,
+    ZoomIn,
+    ZoomOut
 };
 
 enum class InputType {
@@ -26,6 +28,7 @@ enum class InputType {
     SwipeRight,
     SwipeUp,
     SwipeDown,
+    PinchZoom,
     KeyPress,
     Tick,
     Init,
@@ -37,6 +40,9 @@ struct InputEvent {
     int x = 0;
     int y = 0;
     Key key = Key::None;
+    int dx = 0;
+    int dy = 0;
+    float scale = 1.0f;
 };
 
 using EventCallback = std::function<void(const InputEvent&)>;
@@ -59,7 +65,9 @@ public:
                                const std::string& initial,
                                KeyboardCallback cb) = 0;
 
-    virtual bool ensure_network() = 0;
+    virtual bool is_network_connected() const = 0;
+    virtual bool ensure_network(bool force_reconnect = false) = 0;
+    virtual void keep_network_alive() {}
 
     virtual std::string data_dir() const = 0;
     virtual std::string sd_dir() const = 0;

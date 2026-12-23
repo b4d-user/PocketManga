@@ -222,4 +222,23 @@ std::string HttpClient::url_encode(const std::string& s) {
     return out;
 }
 
+bool HttpClient::is_network_error(const std::string& err) {
+    if (err.empty()) return false;
+    std::string low = err;
+    for (size_t i = 0; i < low.size(); ++i) {
+        char c = low[i];
+        if (c >= 'A' && c <= 'Z') low[i] = static_cast<char>(c - 'A' + 'a');
+    }
+    return low.find("could not resolve") != std::string::npos ||
+           low.find("couldn't resolve") != std::string::npos ||
+           low.find("couldn't connect") != std::string::npos ||
+           low.find("could not connect") != std::string::npos ||
+           low.find("failed to connect") != std::string::npos ||
+           low.find("network is unreachable") != std::string::npos ||
+           low.find("no route to host") != std::string::npos ||
+           low.find("timeout") != std::string::npos ||
+           low.find("timed out") != std::string::npos ||
+           low.find("http 0") != std::string::npos;
+}
+
 } // namespace pm

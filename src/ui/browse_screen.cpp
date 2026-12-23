@@ -32,9 +32,9 @@ public:
 
     int active_tab() const override { return 1; }
 
-    void run_search(int page) {
+    void run_search(int page, bool retried = false) {
         if (sources_.empty() || loading_) return;
-        if (!app_.platform().ensure_network()) {
+        if (!app_.platform().ensure_network(retried)) {
             error_ = app_.i18n().tr("browse.network_error");
             app_.request_render(false);
             return;
@@ -47,16 +47,19 @@ public:
         std::string lang = app_.config().mangadex_lang;
         app_.request_render(false);
 
-        std::thread([this, source_id, q, page, lang]() {
+        std::thread([this, source_id, q, page, lang, retried]() {
             SearchResult res;
             std::string err;
             bool ok = app_.ext().search(source_id, q, page, lang, res, err);
-            app_.post_ui([this, ok, res, err]() {
+            app_.post_ui([this, ok, res, err, page, retried]() {
                 loading_ = false;
                 if (ok) {
                     results_ = res.items;
                     has_more_ = res.has_more;
                     error_.clear();
+                } else if (!retried && HttpClient::is_network_error(err)) {
+                    run_search(page, true);
+                    return;
                 } else {
                     error_ = app_.i18n().tr1("browse.error_search", err);
                 }

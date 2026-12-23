@@ -93,7 +93,8 @@ private:
     std::unordered_set<std::string> cover_inflight_;
     std::mutex cover_mutex_;
 
-    bool exiting_ = false;
+    int keepalive_ticks_ = 0;
+    std::atomic<bool> exiting_{false};
 };
 
 // Screen factory functions

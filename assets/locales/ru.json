@@ -51,6 +51,7 @@
   "browse.next_source": "Сменить источник",
   "browse.enter_query": "Введите название манги для поиска.",
   "browse.network_error": "Нет подключения к сети.",
+  "browse.connecting_wifi": "Подключение к Wi-Fi...",
 
   "manga.title": "О манге",
   "manga.author": "Автор: {0}",
@@ -104,6 +105,7 @@
   "reader.offline": "Офлайн",
   "reader.online": "Онлайн",
   "reader.exit": "Выход",
+  "reader.zoom_reset": "1:1",
 
   "bookmarks.title": "Закладки",
   "bookmarks.title_manga": "Закладки: {0}",

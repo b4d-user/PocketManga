@@ -65,7 +65,8 @@ public:
         draw_kb_overlay();
     }
 
-    bool ensure_network() override { return true; }
+    bool is_network_connected() const override { return true; }
+    bool ensure_network(bool) override { return true; }
 
     std::string data_dir() const override { return data_dir_; }
     std::string sd_dir() const override { return sd_dir_; }
@@ -264,12 +265,33 @@ private:
             else if (ks == XK_Page_Up || ks == XK_Prior) k = Key::PrevPage;
             else if (ks == XK_Page_Down || ks == XK_Next) k = Key::NextPage;
             else if (ks == XK_m || ks == XK_M) k = Key::Menu;
+            else if (ks == XK_plus || ks == XK_equal || ks == XK_KP_Add) k = Key::ZoomIn;
+            else if (ks == XK_minus || ks == XK_KP_Subtract) k = Key::ZoomOut;
+            else if ((ks == XK_0 || ks == XK_KP_0) && cb_) {
+                InputEvent ev;
+                ev.type = InputType::PinchZoom;
+                ev.x = w_ / 2;
+                ev.y = h_ / 2;
+                ev.scale = 0.0f; // reset to 1:1
+                cb_(ev);
+                return;
+            }
             if (k != Key::None && cb_) {
                 InputEvent ev;
                 ev.type = InputType::KeyPress;
                 ev.key = k;
                 cb_(ev);
             }
+            return;
+        }
+        if (xev.type == ButtonPress && (xev.xbutton.button == Button4 || xev.xbutton.button == Button5)) {
+            if (kb_active_ || !cb_) return;
+            InputEvent ev;
+            ev.type = InputType::PinchZoom;
+            ev.x = xev.xbutton.x;
+            ev.y = xev.xbutton.y;
+            ev.scale = (xev.xbutton.button == Button4) ? 1.25f : 0.8f;
+            cb_(ev);
             return;
         }
         if (xev.type == ButtonPress && xev.xbutton.button == Button1) {
@@ -289,9 +311,11 @@ private:
             int adx = dx < 0 ? -dx : dx;
             int ady = dy < 0 ? -dy : dy;
             InputEvent ev;
-            if (adx > 55 || ady > 55) {
+            if (adx > 45 || ady > 45) {
                 ev.x = ux;
                 ev.y = uy;
+                ev.dx = dx;
+                ev.dy = dy;
                 if (adx >= ady) {
                     ev.type = (dx < 0) ? InputType::SwipeLeft : InputType::SwipeRight;
                 } else {

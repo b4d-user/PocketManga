@@ -38,6 +38,20 @@ GrayImage render_for_screen(const GrayImage& src,
                             int sub_index = 0,
                             int* out_sub_count = nullptr);
 
+// Render a zoomed & panned viewport directly from the full-resolution source image.
+// center_x_norm / center_y_norm are in [0, 1] and clamped in-place to valid bounds.
+GrayImage render_zoomed_view(const GrayImage& src,
+                             int screen_w,
+                             int screen_h,
+                             FitMode mode,
+                             bool do_auto_crop,
+                             bool do_dither,
+                             int sub_index,
+                             float zoom,
+                             float& center_x_norm,
+                             float& center_y_norm,
+                             int* out_sub_count = nullptr);
+
 // Create a cover thumbnail (aspect fill/fit) in grayscale
 GrayImage make_cover_thumb(const GrayImage& src, int thumb_w, int thumb_h);
 

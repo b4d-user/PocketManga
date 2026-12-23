@@ -20,6 +20,7 @@ class ExtensionManager;
 class Downloader {
 public:
     using ChangeCallback = std::function<void()>;
+    using ReconnectCallback = std::function<bool()>;
 
     Downloader(Database& db, ExtensionManager& ext, HttpClient& http);
     ~Downloader();
@@ -31,10 +32,12 @@ public:
     void set_compress_pages(bool compress);
     void set_data_saver(bool data_saver);
     void set_change_callback(ChangeCallback cb);
+    void set_reconnect_callback(ReconnectCallback cb);
 
     int64_t enqueue(const Manga& manga, const Chapter& chapter);
     void cancel_all();
     bool is_queued_or_running(int64_t chapter_db_id) const;
+    bool has_active_work() const;
     std::vector<DownloadTask> snapshot_tasks() const;
 
     bool delete_downloaded_chapter(int64_t chapter_db_id);
@@ -60,6 +63,7 @@ private:
     std::vector<DownloadTask> tasks_;
     std::thread worker_;
     ChangeCallback on_change_;
+    ReconnectCallback on_reconnect_;
 };
 
 } // namespace pm

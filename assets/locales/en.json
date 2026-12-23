@@ -51,6 +51,7 @@
   "browse.next_source": "Switch source",
   "browse.enter_query": "Enter a manga title to search.",
   "browse.network_error": "No network connection.",
+  "browse.connecting_wifi": "Connecting to Wi-Fi...",
 
   "manga.title": "Manga Info",
   "manga.author": "Author: {0}",
@@ -104,6 +105,7 @@
   "reader.offline": "Offline",
   "reader.online": "Online",
   "reader.exit": "Exit",
+  "reader.zoom_reset": "1:1",
 
   "bookmarks.title": "Bookmarks",
   "bookmarks.title_manga": "Bookmarks: {0}",

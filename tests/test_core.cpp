@@ -130,6 +130,24 @@ static void test_cbz_and_image(const std::string& tmp_dir) {
     GrayImage screen = img::render_for_screen(dec, 758, 1024, FitMode::FitScreen, true, true);
     CHECK(screen.width == 758 && screen.height == 1024, "render_for_screen size");
 
+    // Zoomed viewport tests (1.0x, 2.0x, 4.0x + pan clamping)
+    float cx = 0.5f, cy = 0.5f;
+    GrayImage z1 = img::render_zoomed_view(dec, 758, 1024, FitMode::FitScreen, false, true, 0, 1.0f, cx, cy);
+    CHECK(z1.width == 758 && z1.height == 1024, "render_zoomed_view 1.0x size");
+    CHECK(cx == 0.5f && cy == 0.5f, "render_zoomed_view 1.0x resets center");
+
+    cx = 0.0f; cy = 0.0f;
+    GrayImage z2 = img::render_zoomed_view(dec, 758, 1024, FitMode::FitScreen, false, true, 0, 2.0f, cx, cy);
+    CHECK(z2.width == 758 && z2.height == 1024, "render_zoomed_view 2.0x size");
+    CHECK(cx > 0.1f && cx < 0.4f, "render_zoomed_view 2.0x clamps pan_x");
+    CHECK(cy > 0.1f && cy < 0.4f, "render_zoomed_view 2.0x clamps pan_y");
+
+    cx = 1.0f; cy = 1.0f;
+    GrayImage z4 = img::render_zoomed_view(dec, 758, 1024, FitMode::FitScreen, false, true, 0, 4.0f, cx, cy);
+    CHECK(z4.width == 758 && z4.height == 1024, "render_zoomed_view 4.0x size");
+    CHECK(cx > 0.7f && cx < 0.95f, "render_zoomed_view 4.0x clamps pan_x high");
+    CHECK(cy > 0.7f && cy < 0.95f, "render_zoomed_view 4.0x clamps pan_y high");
+
     // CBZ STORE write & read
     std::string cbz_path = fs::join(tmp_dir, "ch_1.cbz");
     {
@@ -177,6 +195,13 @@ static void test_html_selector() {
 }
 
 static void test_lua_extensions_live() {
+    CHECK(HttpClient::is_network_error("Could not resolve host: api.mangadex.org"), "is_network_error dns");
+    CHECK(HttpClient::is_network_error("HTTP 0 Could not resolve hostname"), "is_network_error http 0");
+    CHECK(HttpClient::is_network_error("Failed to connect to host"), "is_network_error connect");
+    CHECK(HttpClient::is_network_error("Connection timed out"), "is_network_error timeout");
+    CHECK(!HttpClient::is_network_error("HTTP 404"), "is_network_error ignores 404");
+    CHECK(!HttpClient::is_network_error(""), "is_network_error ignores empty");
+
     HttpClient::global_init();
     HttpClient http;
     http.set_ca_bundle(fs::join(PM_ASSET_DIR, "cacert.pem"));
